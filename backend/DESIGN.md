@@ -6,6 +6,59 @@ Postgres (system of record), Neo4j (account model). Module layout follows
 `graph/edges.ts` + `ingest/` mappers) the reason is below. Everything claimed
 here is covered by unit tests plus live smoke scripts (`backend/scripts/`).
 
+## System diagram
+
+```mermaid
+flowchart LR
+    SIM["inventory-sim<br/>(simulated AWS account)<br/>:4000"]
+
+    subgraph BE["backend (same image, two processes)"]
+        API["api<br/>Fastify :3000<br/>/webhooks/inventory (HMAC verify → 202)<br/>/healthz /readyz /metrics"]
+        subgraph WK["worker"]
+            SCHED["scheduler<br/>boot scan + 15 min rescan"]
+            SCAN["discovery.runScan<br/>34 partitions, concurrency-capped<br/>delete only if scan complete"]
+            EVW["events.applyEvent<br/>inbox dedup · version guard<br/>tombstones · hint refetch"]
+            FIND["findings.recompute<br/>detector registry (4 kinds)<br/>diff vs open findings"]
+            LOG["finding consumer<br/>(logs opened / resolved)"]
+        end
+    end
+
+    REDIS[("Redis<br/>BullMQ queues:<br/>inventory-events<br/>finding-events")]
+    PG[("Postgres<br/>scan_jobs · scan_partitions<br/>processed_events · deleted_resources<br/>findings")]
+    NEO[("Neo4j<br/>account model:<br/>:Resource nodes + relationships")]
+
+    SIM -- "1. webhook events (signed)" --> API
+    API -- "2. enqueue (jobId = eventId)" --> REDIS
+    REDIS -- "3. consume" --> EVW
+    SCHED --> SCAN
+    SCAN -- "list pages / 429 · 5xx retry · 403 skip" --> SIM
+    EVW -- "refetch on hint-only events" --> SIM
+    SCAN -- "upsert (version-guarded)" --> NEO
+    EVW -- "upsert / delete" --> NEO
+    SCAN -- "scan state, tombstones" --> PG
+    EVW -- "inbox, tombstones" --> PG
+    SCAN --> FIND
+    EVW --> FIND
+    FIND -- "read resources + edges" --> NEO
+    FIND -- "open/resolve state" --> PG
+    FIND -- "finding.opened / finding.resolved" --> REDIS
+    REDIS --> LOG
+    API -. "queue depth, readiness probes" .-> REDIS
+    API -. "readiness, metrics" .-> PG
+    API -. "readiness" .-> NEO
+```
+
+**Flow.** *Events:* sim → `api` (verify signature, 202 immediately) → Redis
+queue → `worker` applies the event to Neo4j (idempotent, version-guarded) →
+findings recomputed. *Scans:* the worker's scheduler walks every catalog
+partition of the sim, upserts into the same Neo4j model through the same
+upsert path, records per-partition status in Postgres, and only deletes
+unseen resources when every partition succeeded. *Findings:* after every scan
+or applied event, each detector reads the model, the result is diffed against
+open findings in Postgres, and only transitions are published as
+`finding.opened` / `finding.resolved` on a queue, where a logging consumer
+reads them.
+
 ## 1. Queue and delivery guarantees
 
 BullMQ on Redis. The webhook receiver (`api`) verifies the HMAC, returns 202,
