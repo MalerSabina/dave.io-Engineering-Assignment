@@ -2,8 +2,8 @@
 
 TypeScript service (Fastify + plain modules) that scans `inventory-sim`, applies
 webhook change events, stores one account model, and raises findings. Module
-layout follows `SUGGESTED.md`; framework choice and rationale live in
-`../tmp/01-stack-options.md` (decided: Fastify + BullMQ+Redis + Postgres + Neo4j).
+layout follows `SUGGESTED.md`; framework choice and rationale are in
+[`DESIGN.md`](./DESIGN.md) (Fastify + BullMQ/Redis + Postgres + Neo4j).
 
 ## Module ownership (do not cross)
 

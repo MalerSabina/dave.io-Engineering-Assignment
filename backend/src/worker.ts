@@ -40,7 +40,9 @@ async function main(): Promise<void> {
     const findingEvents = findingQueue(env.REDIS_URL);
     const findingStore = new PgFindingStore(pool);
     const publish = (e: FindingEvent) => {
-      void findingEvents.add(e.kind, e, { removeOnComplete: 1000 });
+      findingEvents.add(e.kind, e, { removeOnComplete: 1000 }).catch((err: unknown) => {
+        log.error({ err, kind: e.kind, arn: e.finding.arn }, 'failed to publish finding event');
+      });
     };
     const recompute = () =>
       recomputeFindings({ detectors: DETECTORS, graph, store: findingStore, publish, log });
@@ -67,11 +69,24 @@ async function main(): Promise<void> {
     const tombstones = new PgTombstones(pool);
     eventWorker(env.REDIS_URL, async (job) => {
       const result = await applyEvent({ sink: graph, fetcher: client, inbox, tombstones }, job.data);
-      log.info(
-        { eventId: job.data.eventId, type: job.data.type, arn: job.data.arn, result },
-        'event applied',
-      );
-      if (result === 'applied' || result === 'refreshed' || result === 'deleted') {
+      const ev = { eventId: job.data.eventId, type: job.data.type, arn: job.data.arn, version: job.data.version, result };
+      if (result === 'duplicate') log.info(ev, 'event ignored: duplicate delivery');
+      else if (result === 'stale') log.info(ev, 'event ignored: older than stored version');
+      else log.info(ev, `event ${result}`);
+      if (result === 'deleted') {
+        log.info(
+          {
+            arn: job.data.arn,
+            reason:
+              job.data.type === 'resource.deleted'
+                ? 'resource.deleted event'
+                : 'refetch after hint event returned 404',
+            eventId: job.data.eventId,
+          },
+          'resource deleted',
+        );
+      }
+      if (result === 'applied' || result === 'refreshed' || result === 'deleted' || result === 'reset') {
         await recompute();
       }
       return result;

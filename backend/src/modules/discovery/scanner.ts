@@ -178,6 +178,12 @@ export async function runScan(deps: ScanOptions): Promise<ScanSummary> {
       }
       await sink.deleteMany(stale);
       deleted = stale;
+      for (const arn of stale) {
+        log?.info(
+          { jobId, arn, reason: 'complete scan did not return it and no event touched it since scan start' },
+          'resource deleted',
+        );
+      }
       log?.info({ jobId, deleted: deleted.length }, 'scan deletions applied');
     }
   } else {

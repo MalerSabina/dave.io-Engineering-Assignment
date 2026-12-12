@@ -29,12 +29,12 @@ export async function recomputeFindings(deps: {
     const at = new Date().toISOString();
     for (const f of diff.opened) {
       opened.push(f);
-      deps.log?.info({ kind: f.kind, arn: f.arn }, 'finding opened');
+      deps.log?.debug({ kind: f.kind, arn: f.arn }, 'finding opened (published)');
       await deps.publish({ kind: 'finding.opened', finding: f, at });
     }
     for (const f of diff.resolved) {
       resolved.push(f);
-      deps.log?.info({ kind: f.kind, arn: f.arn }, 'finding resolved');
+      deps.log?.debug({ kind: f.kind, arn: f.arn }, 'finding resolved (published)');
       await deps.publish({ kind: 'finding.resolved', finding: f, at });
     }
   }

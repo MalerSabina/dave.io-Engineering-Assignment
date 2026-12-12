@@ -1,8 +1,5 @@
-export type FindingKind =
-  | 'public-s3-bucket'
-  | 'admin-iam-role'
-  | 'public-subnet-instance'
-  | 'orphaned-attachment';
+/** Free-form slug, owned by the detector that emits it — adding a kind needs no change here. */
+export type FindingKind = string;
 
 export interface Finding {
   kind: FindingKind;
