@@ -1,0 +1,151 @@
+# Local development databases, inventory simulator, and the dave.io backend
+# (api + worker) for the engineering assignment.
+#
+# Bring everything up with:
+#   docker compose up -d
+#   docker compose logs -f api worker
+#
+# Services expose default ports on localhost. Credentials and ports come from
+# .env — see .env.example. The sim delivers change events to the composed api
+# by default; point SIM_WEBHOOK_URL at host.docker.internal to feed a backend
+# running on your machine instead.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: daveio-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-dave}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dave}
+      POSTGRES_DB: ${POSTGRES_DB:-dave}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dave}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  neo4j:
+    image: neo4j:5-community
+    container_name: daveio-neo4j
+    restart: unless-stopped
+    environment:
+      # Format is user/password. Neo4j requires the password to be 8+ chars.
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-neo4jneo4j}
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_dbms_security_procedures_unrestricted: apoc.*
+      NEO4J_dbms_memory_heap_initial__size: 512m
+      NEO4J_dbms_memory_heap_max__size: 1G
+    ports:
+      - "${NEO4J_HTTP_PORT:-7474}:7474"   # browser UI
+      - "${NEO4J_BOLT_PORT:-7687}:7687"   # driver protocol
+    volumes:
+      - neo4j-data:/data
+      - neo4j-logs:/logs
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: daveio-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  inventory-sim:
+    build: ./inventory-sim
+    container_name: daveio-inventory-sim
+    restart: unless-stopped
+    environment:
+      SIM_WEBHOOK_URL: ${SIM_WEBHOOK_URL:-http://api:3000/webhooks/inventory}
+      SIM_WEBHOOK_SECRET: ${SIM_WEBHOOK_SECRET:-change-me-webhook-secret}
+      SIM_SCALE: "20"
+    ports:
+      - "4000:4000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # lets the sim call a backend running on your machine
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Shared backend image (backend/Dockerfile); api receives webhooks, worker
+  # runs scans + event applier + findings recompute. In-container hostnames
+  # below; credentials come from .env with the same names as host runs.
+  api:
+    build: ./backend
+    container_name: daveio-api
+    restart: unless-stopped
+    command: ["node", "dist/api.js"]
+    ports:
+      - "${BACKEND_PORT:-3000}:3000"
+    environment:
+      BACKEND_PORT: 3000
+      INVENTORY_API_URL: http://inventory-sim:4000
+      DATABASE_URL: postgres://${POSTGRES_USER:-dave}:${POSTGRES_PASSWORD:-dave}@postgres:5432/${POSTGRES_DB:-dave}
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: ${NEO4J_USER:-neo4j}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-neo4jneo4j}
+      REDIS_URL: redis://redis:6379
+      SIM_WEBHOOK_SECRET: ${SIM_WEBHOOK_SECRET:-change-me-webhook-secret}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    build: ./backend
+    container_name: daveio-worker
+    restart: unless-stopped
+    command: ["node", "dist/worker.js"]
+    environment:
+      INVENTORY_API_URL: http://inventory-sim:4000
+      DATABASE_URL: postgres://${POSTGRES_USER:-dave}:${POSTGRES_PASSWORD:-dave}@postgres:5432/${POSTGRES_DB:-dave}
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: ${NEO4J_USER:-neo4j}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-neo4jneo4j}
+      REDIS_URL: redis://redis:6379
+      SIM_WEBHOOK_SECRET: ${SIM_WEBHOOK_SECRET:-change-me-webhook-secret}
+      SCAN_INTERVAL_MINUTES: ${SCAN_INTERVAL_MINUTES:-15}
+      SCAN_CONCURRENCY: ${SCAN_CONCURRENCY:-4}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      inventory-sim:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  neo4j-data:
+  neo4j-logs:
+  redis-data:
