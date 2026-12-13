@@ -1,11 +1,19 @@
-import neo4j, { type Driver } from 'neo4j-driver';
+import neo4j, { type Driver, type ManagedTransaction } from 'neo4j-driver';
 import type { Env } from '../../config/env.js';
 import type { SimResource } from '../inventory-client/index.js';
 import { deriveEdges, type EdgeKind } from './edges.js';
+import { decideDelete, decideUpsert } from './guard.js';
 
-export type UpsertResult = 'applied' | 'refreshed' | 'stale' | 'reset';
-// - 'reset': history reset — incoming v1 over a newer stored version (sim
-//   restarts versions at 1). Force-applied; callers must drop tombstones.
+export type UpsertResult = 'applied' | 'refreshed' | 'stale';
+export type DeleteResult = 'deleted' | 'stale';
+
+const LIVE = 'coalesce(n.deleted, false) = false';
+
+/** Whole live account model in memory — what detectors run on. */
+export interface GraphSnapshot {
+  nodes: StoredNode[];
+  edges: { from: string; kind: string; to: string }[];
+}
 
 /** Detector-friendly node record with parsed attributes. */
 export interface StoredNode {
@@ -79,36 +87,30 @@ export class GraphRepo {
     }
   }
 
+  /** Version of a LIVE node (tombstones read as absent). Kept for smoke scripts. */
   async getVersion(arn: string): Promise<number | null> {
     const session = this.driver.session();
     try {
       const res = await session.executeRead((tx) =>
-        tx.run('MATCH (n:Resource {arn: $arn}) RETURN n.version AS v', { arn }),
+        tx.run(`MATCH (n:Resource {arn: $arn}) WHERE ${LIVE} RETURN n.version AS v`, { arn }),
       );
-      const v = res.records[0]?.get('v') ?? null;
-      return typeof v === 'number' ? v : typeof v === 'bigint' ? Number(v) : null;
+      return toNum(res.records[0]?.get('v'));
     } finally {
       await session.close();
     }
   }
 
   /**
-   * Insert or version-guarded update of one resource + full rebuild of its
-   * outgoing edges. Missing targets (not yet scanned, denied slice) simply
-   * yield no edge — later upserts of this node rebuild edges and converge.
+   * Version-guarded insert/update of one resource + full rebuild of its
+   * outgoing edges, atomic per node: the node lock, the version read and the
+   * write all happen in ONE transaction, so concurrent event workers and
+   * scans cannot interleave between guard and write. Missing targets yield no
+   * edge — later upserts of this node rebuild edges and converge.
    */
-  async upsertResource(resource: SimResource): Promise<UpsertResult> {
-    const stored = await this.getVersion(resource.arn);
-    // History reset (sim restarts versions at 1): incoming v1 over a newer
-    // stored version means a NEW history, not an old write — force-apply.
-    if (stored !== null && stored > resource.version && resource.version !== 1) return 'stale';
-    const result: UpsertResult =
-      stored === null || stored < resource.version
-        ? 'applied'
-        : stored === resource.version
-          ? 'refreshed'
-          : 'reset';
-
+  async upsertResource(
+    resource: SimResource,
+    { onEqual = 'refresh' }: { onEqual?: 'refresh' | 'stale' } = {},
+  ): Promise<UpsertResult> {
     const props = {
       id: resource.id,
       type: resource.type,
@@ -121,30 +123,27 @@ export class GraphRepo {
       attributesJson: JSON.stringify(resource.attributes),
     };
     const edges = deriveEdges(resource);
-    // lastSeen tracks "scan/event touched this node now" for the delete rule;
-    // ISO strings compare chronologically. Always updated, even when the
-    // version is unchanged (rescan refresh path).
-    const now = new Date().toISOString();
     const session = this.driver.session();
     try {
-      await session.executeWrite(async (tx) => {
-        // Newer-or-new node (or history reset): store props. Refreshed nodes keep stored props
-        // (identical version) but still get edges rebuilt below.
-        if (result === 'applied' || result === 'reset') {
-          await tx.run('MERGE (n:Resource {arn: $arn}) SET n += $props, n.lastSeen = $now', {
+      // `now` is computed inside the callback so a transient-error retry recomputes it.
+      return await session.executeWrite(async (tx): Promise<UpsertResult> => {
+        const now = new Date().toISOString();
+        const { prev, deleted } = await lockAndRead(tx, resource.arn);
+        const result = decideUpsert(prev, deleted, resource.version, onEqual);
+        if (result === 'stale') return result;
+        if (result === 'applied') {
+          await tx.run('MATCH (n:Resource {arn: $arn}) SET n += $props, n.deleted = false, n.lastSeen = $now', {
             arn: resource.arn,
             props,
             now,
           });
         } else {
-          await tx.run('MERGE (n:Resource {arn: $arn}) SET n.lastSeen = $now', {
+          await tx.run('MATCH (n:Resource {arn: $arn}) SET n.lastSeen = $now', {
             arn: resource.arn,
             now,
           });
         }
-        await tx.run('MATCH (n:Resource {arn: $arn})-[r]->() DELETE r', {
-          arn: resource.arn,
-        });
+        await tx.run('MATCH (n:Resource {arn: $arn})-[r]->() DELETE r', { arn: resource.arn });
         const byKind = new Map<EdgeKind, { id: string[]; arn: string[] }>();
         for (const e of edges) {
           let g = byKind.get(e.kind);
@@ -162,6 +161,7 @@ export class GraphRepo {
                UNWIND $refs AS ref
                MATCH (t:Resource)
                WHERE t.id = ref AND t.accountId = $accountId
+                 AND coalesce(t.deleted, false) = false
                  AND (t.region = $region OR t.region = 'global')
                CREATE (n)-[r:${kind}]->(t)`,
               {
@@ -177,33 +177,89 @@ export class GraphRepo {
               `MATCH (n:Resource {arn: $arn})
                UNWIND $refs AS ref
                MATCH (t:Resource {arn: ref})
+               WHERE coalesce(t.deleted, false) = false
                CREATE (n)-[r:${kind}]->(t)`,
               { arn: resource.arn, refs: [...new Set(refs.arn)] },
             );
           }
         }
+        return result;
       });
     } finally {
       await session.close();
     }
-    return result;
   }
 
-  /** Delete a node + its edges. Returns true if a node was removed. */
-  async deleteResource(arn: string): Promise<boolean> {
-    return (await this.deleteMany([arn])) > 0;
+  /**
+   * Version-guarded soft delete: the node stays as a tombstone
+   * {arn, deleted, version} so later writes at-or-below `version` are stale.
+   * All relationships (both directions) are removed. An unknown ARN gets a
+   * bare tombstone.
+   */
+  async deleteResource(arn: string, version: number): Promise<DeleteResult> {
+    const session = this.driver.session();
+    try {
+      return await session.executeWrite(async (tx): Promise<DeleteResult> => {
+        const { prev, deleted } = await lockAndRead(tx, arn);
+        const result = decideDelete(prev, deleted, version);
+        if (result === 'stale') return result;
+        await tx.run('MATCH (n:Resource {arn: $arn})-[r]-() DELETE r', { arn });
+        await tx.run('MATCH (n:Resource {arn: $arn}) SET n.deleted = true, n.version = $version', {
+          arn,
+          version,
+        });
+        return result;
+      });
+    } finally {
+      await session.close();
+    }
   }
 
-  /** Batch delete. Returns the number of nodes removed. */
-  async deleteMany(arns: string[]): Promise<number> {
+  /**
+   * Scan-reconcile delete (callers only invoke it after a fully-successful
+   * scan): soft-delete every live node not touched since the cutoff. Candidate
+   * listing, locking and deleting happen in ONE transaction, and the cutoff
+   * condition is re-checked under the locks, so a node an event refreshed in
+   * between is not deleted. The stored version is kept (tombstone).
+   */
+  async deleteUnseen(cutoffIso: string): Promise<string[]> {
+    const session = this.driver.session();
+    try {
+      return await session.executeWrite(async (tx): Promise<string[]> => {
+        const cand = await tx.run(
+          `MATCH (n:Resource) WHERE ${LIVE} AND n.lastSeen < $cutoff RETURN n.arn AS arn`,
+          { cutoff: cutoffIso },
+        );
+        const arns = cand.records.map((r) => r.get('arn') as string);
+        if (arns.length === 0) return [];
+        await tx.run('UNWIND $arns AS a MATCH (n:Resource {arn: a}) SET n._lock = true REMOVE n._lock', { arns });
+        const res = await tx.run(
+          `UNWIND $arns AS a
+           MATCH (n:Resource {arn: a})
+           WHERE ${LIVE} AND n.lastSeen < $cutoff
+           OPTIONAL MATCH (n)-[r]-()
+           WITH collect(DISTINCT n) AS ns, collect(DISTINCT r) AS rs
+           FOREACH (x IN rs | DELETE x)
+           FOREACH (m IN ns | SET m.deleted = true)
+           RETURN [m IN ns | m.arn] AS arns`,
+          { arns, cutoff: cutoffIso },
+        );
+        return (res.records[0]?.get('arns') as string[] | undefined) ?? [];
+      });
+    } finally {
+      await session.close();
+    }
+  }
+
+  /** Tooling only: hard-delete specific nodes (tombstones included). */
+  async purge(arns: string[]): Promise<number> {
     if (arns.length === 0) return 0;
     const session = this.driver.session();
     try {
       const res = await session.executeWrite((tx) =>
-        tx.run(
-          'UNWIND $arns AS arn MATCH (n:Resource {arn: arn}) DETACH DELETE n RETURN count(n) AS c',
-          { arns: [...new Set(arns)] },
-        ),
+        tx.run('UNWIND $arns AS a MATCH (n:Resource {arn: a}) DETACH DELETE n RETURN count(n) AS c', {
+          arns: [...new Set(arns)],
+        }),
       );
       return Number(res.records[0]?.get('c') ?? 0);
     } finally {
@@ -211,38 +267,14 @@ export class GraphRepo {
     }
   }
 
-  /**
-   * ARNs whose last touch predates the cutoff — scan-reconcile delete
-   * candidates. Callers only delete these after a fully-successful scan.
-   */
-  async listArnsOlderThan(cutoffIso: string): Promise<string[]> {
+  /** Tooling only: hard-delete every Resource node. */
+  async purgeAll(): Promise<number> {
     const session = this.driver.session();
     try {
-      const res = await session.executeRead((tx) =>
-        tx.run('MATCH (n:Resource) WHERE n.lastSeen < $cutoff RETURN n.arn AS arn', {
-          cutoff: cutoffIso,
-        }),
+      const res = await session.executeWrite((tx) =>
+        tx.run('MATCH (n:Resource) DETACH DELETE n RETURN count(n) AS c'),
       );
-      return res.records.map((r) => r.get('arn') as string);
-    } finally {
-      await session.close();
-    }
-  }
-
-  /** Versions for a batch of ARNs (missing ARNs absent) — tombstone recording. */
-  async getVersions(arns: string[]): Promise<Record<string, number>> {
-    if (arns.length === 0) return {};
-    const session = this.driver.session();
-    try {
-      const res = await session.executeRead((tx) =>
-        tx.run(
-          'UNWIND $arns AS arn MATCH (n:Resource {arn: arn}) RETURN n.arn AS arn, n.version AS v',
-          { arns: [...new Set(arns)] },
-        ),
-      );
-      const out: Record<string, number> = {};
-      for (const r of res.records) out[r.get('arn') as string] = Number(r.get('v'));
-      return out;
+      return Number(res.records[0]?.get('c') ?? 0);
     } finally {
       await session.close();
     }
@@ -275,7 +307,7 @@ export class GraphRepo {
     const session = this.driver.session();
     try {
       const res = await session.executeRead((tx) =>
-        tx.run('MATCH (n:Resource {type: $type}) RETURN properties(n) AS p', { type }),
+        tx.run(`MATCH (n:Resource {type: $type}) WHERE ${LIVE} RETURN properties(n) AS p`, { type }),
       );
       return res.records.map((r) => this.toStoredNode(r.get('p') as Record<string, unknown>));
     } finally {
@@ -295,7 +327,7 @@ export class GraphRepo {
     const session = this.driver.session();
     try {
       const res = await session.executeRead((tx) =>
-        tx.run('MATCH (t:Resource {id: $id, accountId: $accountId}) RETURN properties(t) AS p LIMIT 1', {
+        tx.run('MATCH (t:Resource {id: $id, accountId: $accountId}) WHERE coalesce(t.deleted, false) = false RETURN properties(t) AS p LIMIT 1', {
           id,
           accountId,
         }),
@@ -326,7 +358,10 @@ export class GraphRepo {
     const session = this.driver.session();
     try {
       const res = await session.executeRead((tx) =>
-        tx.run(`MATCH (n:Resource {arn: $arn}) MATCH ${pattern} RETURN t.arn AS neighbor`, { arn }),
+        tx.run(
+          `MATCH (n:Resource {arn: $arn}) WHERE ${LIVE} MATCH ${pattern} WHERE coalesce(t.deleted, false) = false RETURN t.arn AS neighbor`,
+          { arn },
+        ),
       );
       return res.records.map((r) => r.get('neighbor') as string);
     } finally {
@@ -339,7 +374,7 @@ export class GraphRepo {
     const session = this.driver.session();
     try {
       const res = await session.executeRead((tx) =>
-        tx.run('MATCH (n:Resource {arn: $arn}) RETURN properties(n) AS p', { arn }),
+        tx.run(`MATCH (n:Resource {arn: $arn}) WHERE ${LIVE} RETURN properties(n) AS p`, { arn }),
       );
       const p = res.records[0]?.get('p') as Record<string, unknown> | undefined;
       return p ? { arn, ...p } : null;
@@ -352,7 +387,7 @@ export class GraphRepo {
     const session = this.driver.session();
     try {
       const res = await session.executeRead((tx) =>
-        tx.run('MATCH (n:Resource) RETURN count(n) AS c'),
+        tx.run(`MATCH (n:Resource) WHERE ${LIVE} RETURN count(n) AS c`),
       );
       return Number(res.records[0]?.get('c') ?? 0);
     } finally {
@@ -375,4 +410,51 @@ export class GraphRepo {
       await session.close();
     }
   }
+
+  /**
+   * Whole live model in two reads — detectors then run in memory (no N+1).
+   * Neo4j is READ COMMITTED, so the two reads are not one snapshot: edges
+   * whose endpoints are not in the node set are dropped.
+   */
+  async snapshot(): Promise<GraphSnapshot> {
+    const session = this.driver.session();
+    try {
+      return await session.executeRead(async (tx) => {
+        const nodesRes = await tx.run(`MATCH (n:Resource) WHERE ${LIVE} RETURN properties(n) AS p`);
+        const nodes = nodesRes.records.map((r) => this.toStoredNode(r.get('p') as Record<string, unknown>));
+        const known = new Set(nodes.map((n) => n.arn));
+        const edgesRes = await tx.run(
+          `MATCH (a:Resource)-[r]->(b:Resource)
+           WHERE coalesce(a.deleted, false) = false AND coalesce(b.deleted, false) = false
+           RETURN a.arn AS from, type(r) AS kind, b.arn AS to`,
+        );
+        const edges = edgesRes.records
+          .map((r) => ({ from: r.get('from') as string, kind: r.get('kind') as string, to: r.get('to') as string }))
+          .filter((e) => known.has(e.from) && known.has(e.to));
+        return { nodes, edges };
+      });
+    } finally {
+      await session.close();
+    }
+  }
+}
+
+function toNum(v: unknown): number | null {
+  if (v === null || v === undefined) return null;
+  if (neo4j.isInt(v)) return v.toNumber();
+  return Number(v);
+}
+
+/** Take the node lock (held until commit) and read its version + tombstone flag. */
+async function lockAndRead(
+  tx: ManagedTransaction,
+  arn: string,
+): Promise<{ prev: number | null; deleted: boolean }> {
+  await tx.run('MERGE (n:Resource {arn: $arn}) SET n._lock = true REMOVE n._lock', { arn });
+  const res = await tx.run(
+    'MATCH (n:Resource {arn: $arn}) RETURN n.version AS prev, coalesce(n.deleted, false) AS deleted',
+    { arn },
+  );
+  const rec = res.records[0];
+  return { prev: toNum(rec?.get('prev')), deleted: Boolean(rec?.get('deleted')) };
 }

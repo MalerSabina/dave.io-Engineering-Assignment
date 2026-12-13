@@ -11,3 +11,14 @@ CREATE TABLE IF NOT EXISTS findings (
 );
 
 CREATE INDEX IF NOT EXISTS findings_open_idx ON findings (kind) WHERE status = 'open';
+
+-- Transactional outbox: finding events are written in the same transaction as
+-- the open/resolve state change, then relayed to the queue (at-least-once).
+CREATE TABLE IF NOT EXISTS finding_outbox (
+  id BIGSERIAL PRIMARY KEY,
+  event JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  sent_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS finding_outbox_unsent_idx ON finding_outbox (id) WHERE sent_at IS NULL;

@@ -4,7 +4,6 @@ import type {
   ScanPartition,
   SimResource,
 } from '../inventory-client/types.js';
-import type { UpsertResult } from '../graph/index.js';
 import type { Logger } from 'pino';
 
 export type PartitionStatus = 'ok' | 'denied' | 'failed';
@@ -16,8 +15,6 @@ export interface PartitionOutcome {
   status: PartitionStatus;
   count: number;
   error: string | null;
-  /** Resources force-applied because the sim restarted its history. */
-  resets: number;
 }
 
 export interface ScanSummary {
@@ -40,10 +37,9 @@ export interface PartitionLister {
 
 /** Narrow surface the scanner needs from the account model (GraphRepo satisfies it). */
 export interface AccountSink {
-  upsertResource(resource: SimResource): Promise<UpsertResult>;
-  listArnsOlderThan(cutoffIso: string): Promise<string[]>;
-  getVersions(arns: string[]): Promise<Record<string, number>>;
-  deleteMany(arns: string[]): Promise<number>;
+  upsertResource(resource: SimResource, opts?: { onEqual?: 'refresh' | 'stale' }): Promise<unknown>;
+  /** Soft-deletes every live node untouched since the cutoff; returns their ARNs. */
+  deleteUnseen(cutoffIso: string): Promise<string[]>;
 }
 
 export interface ScanJobStore {
@@ -78,24 +74,18 @@ async function scanOnePartition(
   sink: AccountSink,
   partition: ScanPartition,
   pageLimit: number,
-  tombstones?: ScanOptions['tombstones'],
 ): Promise<PartitionOutcome> {
   const base = {
     type: partition.type,
     region: partition.region ?? null,
     count: 0,
-    resets: 0,
   };
   try {
     await client.listAll(partition, {
       limit: pageLimit,
       onPage: async (page) => {
         for (const resource of page.resources) {
-          const result = await sink.upsertResource(resource);
-          if (result === 'reset') {
-            base.resets += 1;
-            await tombstones?.clear(resource.arn);
-          }
+          await sink.upsertResource(resource, { onEqual: 'refresh' });
           base.count += 1;
         }
       },
@@ -116,14 +106,6 @@ export interface ScanOptions {
   concurrency: number;
   pageLimit?: number;
   log?: Logger;
-  /** Optional delete markers: scan-deletes record the last stored version so
-   * a late out-of-order event cannot resurrect the node; history resets clear
-   * stale markers. Backed by the events module's tombstone table; omitted in
-   * unit tests via fakes. */
-  tombstones?: {
-    record(arn: string, version: number): Promise<void>;
-    clear(arn: string): Promise<void>;
-  };
 }
 
 /**
@@ -135,26 +117,20 @@ export interface ScanOptions {
  * denied/failed partition → no deletions, scan marked incomplete.
  */
 export async function runScan(deps: ScanOptions): Promise<ScanSummary> {
-  const { client, sink, store, concurrency, pageLimit = 100, log, tombstones } = deps;
+  const { client, sink, store, concurrency, pageLimit = 100, log } = deps;
   const startedAt = new Date().toISOString();
   const jobId = await store.createJob(startedAt);
   log?.info({ jobId, startedAt }, 'scan started');
 
   const partitions = await client.listPartitions();
   const outcomes = await mapLimit(partitions, concurrency, async (p) => {
-    const outcome = await scanOnePartition(client, sink, p, pageLimit, tombstones);
+    const outcome = await scanOnePartition(client, sink, p, pageLimit);
     await store.recordPartition(jobId, outcome);
     if (outcome.status === 'ok') {
       log?.info(
         { jobId, partition: `${outcome.type} @ ${outcome.region ?? 'global'}` },
         `partition ok (${outcome.count} resources)`,
       );
-      if (outcome.resets > 0) {
-        log?.warn(
-          { jobId, partition: `${outcome.type} @ ${outcome.region ?? 'global'}`, resets: outcome.resets },
-          'history reset detected — sim restarted versions at 1, force-applied',
-        );
-      }
     } else {
       log?.warn(
         { jobId, partition: `${outcome.type} @ ${outcome.region ?? 'global'}`, error: outcome.error },
@@ -168,24 +144,14 @@ export async function runScan(deps: ScanOptions): Promise<ScanSummary> {
   const complete = outcomes.every((o) => o.status === 'ok');
   let deleted: string[] = [];
   if (complete && seen > 0) {
-    const stale = await sink.listArnsOlderThan(startedAt);
-    if (stale.length > 0) {
-      if (tombstones) {
-        const versions = await sink.getVersions(stale);
-        for (const [arn, version] of Object.entries(versions)) {
-          await tombstones.record(arn, version);
-        }
-      }
-      await sink.deleteMany(stale);
-      deleted = stale;
-      for (const arn of stale) {
-        log?.info(
-          { jobId, arn, reason: 'complete scan did not return it and no event touched it since scan start' },
-          'resource deleted',
-        );
-      }
-      log?.info({ jobId, deleted: deleted.length }, 'scan deletions applied');
+    deleted = await sink.deleteUnseen(startedAt);
+    for (const arn of deleted) {
+      log?.info(
+        { jobId, arn, reason: 'complete scan did not return it and no event touched it since scan start' },
+        'resource deleted',
+      );
     }
+    if (deleted.length > 0) log?.info({ jobId, deleted: deleted.length }, 'scan deletions applied');
   } else {
     log?.warn({ jobId, complete, seen }, 'scan incomplete — no deletions applied');
   }

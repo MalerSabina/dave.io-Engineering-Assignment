@@ -16,7 +16,8 @@
     "smoke:graph": "tsx scripts/graph-smoke.ts",
     "smoke:discovery": "tsx scripts/discovery-smoke.ts",
     "smoke:events": "tsx scripts/events-smoke.ts",
-    "smoke:findings": "tsx scripts/findings-smoke.ts"
+    "smoke:findings": "tsx scripts/findings-smoke.ts",
+    "clean": "tsx scripts/clean.ts"
   },
   "dependencies": {
     "bullmq": "^5.12.0",

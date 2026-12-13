@@ -111,48 +111,48 @@ try {
   await new Promise((r) => setTimeout(r, 2000));
   check('stale did not resurrect', !(await graph.getNode(arn)));
 
-  // 6. history reset: v5 then v1 → v1 force-applies (new history, not stale).
-  const resetArn = `arn:aws:s3:::smoke-reset-${uid}`;
-  const mkReset = (version: number, eventId: string) => ({
+  // 5b. event AT the tombstone version (v2) must not resurrect either.
+  const atTomb = { ...created, eventId: `evt_smoke_tomb_${uid}`, type: 'resource.updated', version: 2 };
+  atTomb.resource = { ...created.resource, version: 2 };
+  check('tombstone-version event → 202', (await postEvent(atTomb)) === 202);
+  await new Promise((r) => setTimeout(r, 2000));
+  check('tombstone-version event did not resurrect', !(await graph.getNode(arn)));
+
+  // 6. late v1 after v5 → stale, version stays 5 (no history-reset heuristic).
+  const lateArn = `arn:aws:s3:::smoke-late-${uid}`;
+  const mkLate = (version: number, eventId: string) => ({
     eventId,
     type: 'resource.updated',
     occurredAt: new Date().toISOString(),
-    arn: resetArn,
+    arn: lateArn,
     resourceType: 's3:bucket',
     region: 'us-east-1',
     accountId: '784985674521',
     version,
     resource: {
-      arn: resetArn, id: `smoke-reset-${uid}`, type: 's3:bucket', region: 'us-east-1',
+      arn: lateArn, id: `smoke-late-${uid}`, type: 's3:bucket', region: 'us-east-1',
       accountId: '784985674521', tags: {}, version,
       lastModified: new Date().toISOString(),
-      attributes: { Name: `smoke-reset-${uid}` },
+      attributes: { Name: `smoke-late-${uid}` },
     },
   });
   const waitVersion = async (want: number, timeoutMs = 15000): Promise<number | null> => {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
-      const n = await graph.getNode(resetArn);
+      const n = await graph.getNode(lateArn);
       if (n && Number(n['version']) === want) return want;
       await new Promise((r) => setTimeout(r, 500));
     }
-    const n = await graph.getNode(resetArn);
+    const n = await graph.getNode(lateArn);
     return n ? Number(n['version']) : null;
   };
-  check('reset v5 → 202', (await postEvent(mkReset(5, `evt_smoke_reset5_${uid}`))) === 202);
-  check('reset v5 applied', (await waitVersion(5)) === 5);
-  check('reset v1 → 202', (await postEvent(mkReset(1, `evt_smoke_reset1_${uid}`))) === 202);
-  check('reset v1 force-applied (not stale)', (await waitVersion(1)) === 1);
-  const resetDel = {
-    eventId: `evt_smoke_resetdel_${uid}`,
-    type: 'resource.deleted',
-    occurredAt: new Date().toISOString(),
-    arn: resetArn, resourceType: 's3:bucket', region: 'us-east-1',
-    accountId: '784985674521', version: 2,
-  };
-  check('reset cleanup → 202', (await postEvent(resetDel)) === 202);
-  check('reset node deleted', await waitFor(resetArn, false));
+  check('late v5 → 202', (await postEvent(mkLate(5, `evt_smoke_late5_${uid}`))) === 202);
+  check('late v5 applied', (await waitVersion(5)) === 5);
+  check('late v1 → 202', (await postEvent(mkLate(1, `evt_smoke_late1_${uid}`))) === 202);
+  await new Promise((r) => setTimeout(r, 2000));
+  check('late v1 ignored: version stays 5', (await waitVersion(5, 1000)) === 5);
 } finally {
+  await graph.purge([arn, `arn:aws:s3:::smoke-late-${uid}`]).catch(() => 0);
   await graph.close();
 }
 

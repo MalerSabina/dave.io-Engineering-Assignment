@@ -13,7 +13,7 @@ layout follows `SUGGESTED.md`; framework choice and rationale are in
 | `src/modules/discovery` | scan orchestration, `scan_jobs` rows, concurrency | `inventory-client`, `graph`, `pg` |
 | `src/modules/ingest` | per-service attribute→edge mappers (new type = new case in its service file) | `graph` types (type-only) |
 | `src/modules/graph` | **only** place that talks to Neo4j (+ detector reads) | `config`, `lib`, `ingest` mappers |
-| `src/modules/events` | webhook verify → enqueue → version-guarded apply + tombstones | `inventory-client`, `graph`, queue |
+| `src/modules/events` | webhook verify → enqueue → apply (inbox marked after apply) via the graph's atomic version guard | `inventory-client`, `graph`, queue |
 | `src/modules/findings` | detector registry + open/resolved diff + finding-events bus | `graph` reads |
 | `src/modules/health` | liveness + readiness probes | injected checkers only |
 | `src/common` | error shape (`filters`) + request timing (`interceptors`); validation lives per-module | `lib` |
@@ -29,7 +29,8 @@ curl -s http://localhost:3000/readyz      # deps: postgres/neo4j/redis/sim
 
 cd backend && npm install     # once / after package.json changes
 npm run typecheck             # strict TS check
-npm test                      # contract tests, stubbed fetch — no sim needed
+npm test                      # unit tests (stubbed fetch, in-memory model) — no sim needed
+npm run clean                 # reset all backend state (stop the worker first)
 ```
 
 Live smoke test against the sim (catalog → 34 partitions → drain sample
@@ -55,7 +56,7 @@ Useful while developing:
 ```bash
 curl -s "http://localhost:4000/v1/resources?type=s3:bucket&limit=1" | head -c 500
 curl -s http://localhost:4000/v1/events   # recent change-event feed
-docker compose restart inventory-sim      # fresh timeline (versions back to 1)
+docker compose restart inventory-sim      # fresh timeline — then follow the Restart workflow below
 docker compose logs -f inventory-sim
 ```
 
@@ -74,10 +75,10 @@ for a host-run backend instead, set
 - [x] `discovery` (34-partition fan-out, `scan_jobs`+`scan_partitions` rows,
       full-success-only delete rule, scheduler; `npm run smoke:discovery`)
 - [x] `events` webhook (HMAC on raw bytes → 202 fast → BullMQ) + applier
-      (inbox dedup, version guard, hint-only refetch, tombstones vs resurrection;
+      (inbox marked after apply, atomic version guard, hint-only refetch, soft-delete tombstones;
       `npm run smoke:events` needs redis+api+worker)
 - [x] `findings` — 4 detectors behind registry (real AWS evaluation) + open/resolved
-      diff → `finding.opened`/`finding.resolved` on queue + logging consumer
+      diff → transactional outbox → relay → `finding.opened`/`finding.resolved` on queue + logging consumer
       (`npm run smoke:findings`); recompute runs after each scan + applied event
 - [x] SUGGESTED alignment: `ingest/` per-service mappers, `common/` error shape +
       request timing, `health/` real readiness probes, `GraphRepo.ping()`,
@@ -86,3 +87,20 @@ for a host-run backend instead, set
       `api` + `worker` + `redis` services, sim → composed api webhook default
       (verified live: build + boot scan + findings + event delivery)
 - [x] `DESIGN.md` (queue guarantees, storage, reconcile, scale, ReadOnlyAccess review)
+
+## Restart workflow (sim restart = clean state)
+
+The sim restarts its history at version 1, and the backend deliberately has no
+"history reset" heuristic: after restarting the sim, wipe the backend state.
+From the repo root:
+
+```bash
+docker compose stop worker
+docker compose restart inventory-sim
+cd backend && npm run clean      # account model, scan/event/finding tables, outbox, queues
+cd .. && docker compose start worker
+```
+
+(PowerShell: use `;` instead of `&&`.) Run this once after upgrading to a
+build that changed schemas or storage (e.g. the tombstone move into Neo4j):
+`clean` also runs the migrations, so a first deploy is safe.

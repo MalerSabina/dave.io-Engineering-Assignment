@@ -2,13 +2,14 @@ import { Pool } from 'pg';
 import { loadEnv } from './config/env.js';
 import { createLogger } from './lib/logger.js';
 import { eventWorker } from './lib/queue.js';
+import { singleFlight } from './lib/singleFlight.js';
 import { InventoryClient } from './modules/inventory-client/index.js';
 import { GraphRepo } from './modules/graph/index.js';
 import { PgScanJobStore, migrate } from './modules/discovery/db.js';
 import { runScan } from './modules/discovery/scanner.js';
 import { startScheduler } from './modules/discovery/scheduler.js';
 import { applyEvent } from './modules/events/applier.js';
-import { PgEventInbox, PgTombstones, migrateEvents } from './modules/events/store.js';
+import { PgEventInbox, migrateEvents } from './modules/events/store.js';
 import {
   DETECTORS,
   findingQueue,
@@ -16,7 +17,7 @@ import {
   migrateFindings,
   PgFindingStore,
   recomputeFindings,
-  type FindingEvent,
+  relayOutbox,
 } from './modules/findings/index.js';
 
 const env = loadEnv();
@@ -39,13 +40,24 @@ async function main(): Promise<void> {
 
     const findingEvents = findingQueue(env.REDIS_URL);
     const findingStore = new PgFindingStore(pool);
-    const publish = (e: FindingEvent) => {
-      findingEvents.add(e.kind, e, { removeOnComplete: 1000 }).catch((err: unknown) => {
-        log.error({ err, kind: e.kind, arn: e.finding.arn }, 'failed to publish finding event');
-      });
+
+    // Finding events are committed to a Postgres outbox with the state change,
+    // then relayed to the queue (at-least-once; jobId dedups resends).
+    const relay = singleFlight(
+      () => relayOutbox(pool, findingEvents, log),
+      (err) => log.error({ err }, 'finding outbox relay crashed'),
+    );
+    // Recomputes are single-flight: concurrent triggers coalesce into one rerun.
+    const recomputeOnce = singleFlight(
+      () => recomputeFindings({ detectors: DETECTORS, graph, store: findingStore, log }),
+      (err) => log.error({ err }, 'findings recompute failed'),
+    );
+    const recompute = async (): Promise<void> => {
+      await recomputeOnce();
+      await relay();
     };
-    const recompute = () =>
-      recomputeFindings({ detectors: DETECTORS, graph, store: findingStore, publish, log });
+    setInterval(() => void relay(), 5_000).unref();
+    await relay(); // drain rows left by a crash before anything else
 
     const doScan = async () => {
       const summary = await runScan({
@@ -66,12 +78,11 @@ async function main(): Promise<void> {
     startScheduler(env.SCAN_INTERVAL_MINUTES * 60_000, doScan, log);
 
     const inbox = new PgEventInbox(pool);
-    const tombstones = new PgTombstones(pool);
     eventWorker(env.REDIS_URL, async (job) => {
-      const result = await applyEvent({ sink: graph, fetcher: client, inbox, tombstones }, job.data);
+      const result = await applyEvent({ sink: graph, fetcher: client, inbox }, job.data);
       const ev = { eventId: job.data.eventId, type: job.data.type, arn: job.data.arn, version: job.data.version, result };
       if (result === 'duplicate') log.info(ev, 'event ignored: duplicate delivery');
-      else if (result === 'stale') log.info(ev, 'event ignored: older than stored version');
+      else if (result === 'stale') log.info(ev, 'event ignored: stale (version not newer than stored)');
       else log.info(ev, `event ${result}`);
       if (result === 'deleted') {
         log.info(
@@ -86,7 +97,14 @@ async function main(): Promise<void> {
           'resource deleted',
         );
       }
-      if (result === 'applied' || result === 'refreshed' || result === 'deleted' || result === 'reset') {
+      // A retried job (attemptsMade > 0) may have applied the model change on an
+      // earlier attempt whose recompute never ran: recompute unless it is a true duplicate.
+      if (
+        result === 'applied' ||
+        result === 'refreshed' ||
+        result === 'deleted' ||
+        (job.attemptsMade > 0 && result !== 'duplicate')
+      ) {
         await recompute();
       }
       return result;

@@ -4,7 +4,8 @@ import { adminRoleDetector } from '../src/modules/findings/adminRoles.js';
 import { orphanedAttachmentDetector } from '../src/modules/findings/orphans.js';
 import { publicBucketDetector } from '../src/modules/findings/publicBuckets.js';
 import { publicInstanceDetector } from '../src/modules/findings/publicInstances.js';
-import type { FindingsGraph, StoredNode } from '../src/modules/findings/types.js';
+import { SnapshotGraph } from '../src/modules/findings/snapshot.js';
+import type { StoredNode } from '../src/modules/findings/types.js';
 
 function node(partial: Partial<StoredNode> & { arn: string; type: string }): StoredNode {
   return {
@@ -23,26 +24,9 @@ interface Edge {
   kind: string;
 }
 
-class FakeGraph implements FindingsGraph {
-  constructor(
-    private readonly nodes: StoredNode[] = [],
-    private readonly edges: Edge[] = [],
-  ) {}
-
-  async byType(type: string): Promise<StoredNode[]> {
-    return this.nodes.filter((n) => n.type === type);
-  }
-  async node(arn: string): Promise<StoredNode | null> {
-    return this.nodes.find((n) => n.arn === arn) ?? null;
-  }
-  async byId(id: string, accountId: string): Promise<StoredNode | null> {
-    return this.nodes.find((n) => n.id === id && n.accountId === accountId) ?? null;
-  }
-  async outgoing(arn: string, kind: string): Promise<string[]> {
-    return this.edges.filter((e) => e.from === arn && e.kind === kind).map((e) => e.to);
-  }
-  async incoming(arn: string, kind: string): Promise<string[]> {
-    return this.edges.filter((e) => e.to === arn && e.kind === kind).map((e) => e.from);
+class FakeGraph extends SnapshotGraph {
+  constructor(nodes: StoredNode[] = [], edges: Edge[] = []) {
+    super({ nodes, edges });
   }
 }
 

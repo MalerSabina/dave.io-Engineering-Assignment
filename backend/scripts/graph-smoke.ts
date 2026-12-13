@@ -78,20 +78,30 @@ try {
   const sameResult = await graph.upsertResource(victim);
   check('same-version upsert refreshes', sameResult === 'refreshed', `result=${sameResult}`);
 
-  // History reset: v5 then v1 → 'reset', version back to 1.
-  const resetArn = 'arn:dbg:reset-probe';
-  const resetBase = {
-    id: 'reset-probe', type: 's3:bucket', region: 'us-east-1',
+  // Late v1 over v5 → stale, version stays 5 (no history-reset heuristic).
+  const lateArn = 'arn:dbg:late-probe';
+  const base = {
+    id: 'late-probe', type: 's3:bucket', region: 'us-east-1',
     accountId: '784985674521', tags: {},
     lastModified: new Date().toISOString(), attributes: {},
   } satisfies Partial<SimResource>;
-  upserted.push(resetArn);
-  await graph.upsertResource({ ...resetBase, arn: resetArn, version: 5 } as SimResource);
-  const resetResult = await graph.upsertResource({ ...resetBase, arn: resetArn, version: 1 } as SimResource);
-  check('history reset force-applies', resetResult === 'reset', `result=${resetResult}`);
-  check('reset restores version 1', (await graph.getVersion(resetArn)) === 1);
+  upserted.push(lateArn);
+  await graph.upsertResource({ ...base, arn: lateArn, version: 5 } as SimResource);
+  const lateResult = await graph.upsertResource({ ...base, arn: lateArn, version: 1 } as SimResource);
+  check('late v1 over v5 is stale', lateResult === 'stale', `result=${lateResult}`);
+  check('version stays 5', (await graph.getVersion(lateArn)) === 5);
+
+  // Concurrency probe: racing v4/v5 upserts must always end at v5.
+  const raceArn = 'arn:dbg:race-probe';
+  upserted.push(raceArn);
+  const racers: Promise<unknown>[] = [];
+  for (let i = 0; i < 20; i += 1) {
+    racers.push(graph.upsertResource({ ...base, id: 'race-probe', arn: raceArn, version: i % 2 === 0 ? 4 : 5 } as SimResource));
+  }
+  await Promise.all(racers);
+  check('concurrent v4/v5 upserts end at v5', (await graph.getVersion(raceArn)) === 5, `v=${await graph.getVersion(raceArn)}`);
 } finally {
-  for (const arn of new Set(upserted)) await graph.deleteResource(arn);
+  await graph.purge([...new Set(upserted)]);
   const left = await graph.countNodes();
   check('cleanup removes test nodes', left === 0, `${left} left`);
   await graph.close();

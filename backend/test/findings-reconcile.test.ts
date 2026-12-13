@@ -1,15 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { recomputeFindings, type FindingStore } from '../src/modules/findings/reconcile.js';
-import type { Detector, Finding, FindingEvent, FindingsGraph, FindingKind } from '../src/modules/findings/types.js';
+import type { Detector, Finding, FindingKind } from '../src/modules/findings/types.js';
 
-const emptyGraph = {
-  byType: async () => [],
-  node: async () => null,
-  byId: async () => null,
-  outgoing: async () => [],
-  incoming: async () => [],
-} satisfies FindingsGraph;
+const emptyGraph = { snapshot: async () => ({ nodes: [], edges: [] }) };
 
 class MemFindingStore implements FindingStore {
   open = new Map<string, Finding>(); // key: kind|arn
@@ -49,30 +43,18 @@ function detectorReturning(found: Finding[]): Detector {
 describe('recomputeFindings', () => {
   it('opens once, stays silent, resolves once', async () => {
     const store = new MemFindingStore();
-    const events: FindingEvent[] = [];
     const deps = (found: Finding[]) => ({
       detectors: [detectorReturning(found)],
       graph: emptyGraph,
       store,
-      publish: async (e: FindingEvent) => {
-        events.push(e);
-      },
     });
+    const counts = (r: { opened: Finding[]; resolved: Finding[] }) => [r.opened.length, r.resolved.length];
 
-    let r = await recomputeFindings(deps([bucketFinding]));
-    assert.equal(r.opened.length, 1);
-    assert.equal(events.filter((e) => e.kind === 'finding.opened').length, 1);
-
-    r = await recomputeFindings(deps([bucketFinding]));
-    assert.deepEqual([r.opened.length, r.resolved.length], [0, 0]);
-    assert.equal(events.length, 1);
-
-    r = await recomputeFindings(deps([]));
-    assert.equal(r.resolved.length, 1);
-    assert.equal(events.filter((e) => e.kind === 'finding.resolved').length, 1);
-
-    r = await recomputeFindings(deps([]));
-    assert.deepEqual([r.opened.length, r.resolved.length], [0, 0]);
-    assert.equal(events.length, 2);
+    assert.deepEqual(counts(await recomputeFindings(deps([bucketFinding]))), [1, 0]);
+    assert.deepEqual(counts(await recomputeFindings(deps([bucketFinding]))), [0, 0]);
+    assert.deepEqual(counts(await recomputeFindings(deps([]))), [0, 1]);
+    assert.deepEqual(counts(await recomputeFindings(deps([]))), [0, 0]);
+    // reopening after resolve is a fresh open
+    assert.deepEqual(counts(await recomputeFindings(deps([bucketFinding]))), [1, 0]);
   });
 });

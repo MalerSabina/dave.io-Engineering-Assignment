@@ -63,8 +63,7 @@ try {
 } finally {
   if (graph) {
     try {
-      const all = await graph.listArnsOlderThan('9999-01-01T00:00:00.000Z');
-      await graph.deleteMany(all);
+      await graph.purgeAll();
       await clearScans(pool);
       const left = await graph.countNodes();
       check('cleanup removes test nodes', left === 0, `${left} left`);

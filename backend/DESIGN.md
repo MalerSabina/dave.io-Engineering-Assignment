@@ -17,14 +17,15 @@ flowchart LR
         subgraph WK["worker"]
             SCHED["scheduler<br/>boot scan + 15 min rescan"]
             SCAN["discovery.runScan<br/>34 partitions, concurrency-capped<br/>delete only if scan complete"]
-            EVW["events.applyEvent<br/>inbox dedup · version guard<br/>tombstones · hint refetch"]
-            FIND["findings.recompute<br/>detector registry (4 kinds)<br/>diff vs open findings"]
+            EVW["events.applyEvent<br/>inbox dedup · atomic version guard<br/>soft-delete tombstones · hint refetch"]
+            FIND["findings.recompute<br/>detector registry (4 kinds)<br/>in-memory snapshot · diff vs open"]
+            RELAY["outbox relay<br/>(every recompute + 5 s)"]
             LOG["finding consumer<br/>(logs opened / resolved)"]
         end
     end
 
     REDIS[("Redis<br/>BullMQ queues:<br/>inventory-events<br/>finding-events")]
-    PG[("Postgres<br/>scan_jobs · scan_partitions<br/>processed_events · deleted_resources<br/>findings")]
+    PG[("Postgres<br/>scan_jobs · scan_partitions<br/>processed_events<br/>findings · finding_outbox")]
     NEO[("Neo4j<br/>account model:<br/>:Resource nodes + relationships")]
 
     SIM -- "1. webhook events (signed)" --> API
@@ -35,13 +36,14 @@ flowchart LR
     EVW -- "refetch on hint-only events" --> SIM
     SCAN -- "upsert (version-guarded)" --> NEO
     EVW -- "upsert / delete" --> NEO
-    SCAN -- "scan state, tombstones" --> PG
-    EVW -- "inbox, tombstones" --> PG
+    SCAN -- "scan state" --> PG
+    EVW -- "inbox (marked after apply)" --> PG
     SCAN --> FIND
     EVW --> FIND
-    FIND -- "read resources + edges" --> NEO
-    FIND -- "open/resolve state" --> PG
-    FIND -- "finding.opened / finding.resolved" --> REDIS
+    FIND -- "snapshot: nodes + edges" --> NEO
+    FIND -- "open/resolve state + outbox rows (one tx)" --> PG
+    PG -- "unsent outbox rows" --> RELAY
+    RELAY -- "finding.opened / finding.resolved" --> REDIS
     REDIS --> LOG
     API -. "queue depth, readiness probes" .-> REDIS
     API -. "readiness, metrics" .-> PG
@@ -55,9 +57,9 @@ partition of the sim, upserts into the same Neo4j model through the same
 upsert path, records per-partition status in Postgres, and only deletes
 unseen resources when every partition succeeded. *Findings:* after every scan
 or applied event, each detector reads the model, the result is diffed against
-open findings in Postgres, and only transitions are published as
-`finding.opened` / `finding.resolved` on a queue, where a logging consumer
-reads them.
+open findings in Postgres, and only transitions are written to an outbox in
+the same transaction; a relay publishes them as `finding.opened` /
+`finding.resolved` on a queue, where a logging consumer reads them.
 
 ## 1. Queue and delivery guarantees
 
@@ -69,12 +71,20 @@ We rely on **at-least-once delivery plus idempotent consumers**, never on
 exactly-once:
 
 - `jobId = eventId` — BullMQ drops re-queues of the same in-flight job.
-- `processed_events(event_id PK)` inbox — `claim()` wins exactly once even for
-  concurrent redeliveries; duplicates log `duplicate` and stop.
-- `version` guard — an older state never overwrites a newer one (`stale`).
-- Tombstones (`deleted_resources`, max-merged) — a late write at-or-below a
-  delete marker is `stale`, so deletes can't be resurrected after their version
-  info is gone.
+- `processed_events(event_id PK)` inbox — checked first, **marked only after a
+  successful apply**, so a failed apply is retried for real instead of turning
+  into a `duplicate` and losing the event.
+- `version` guard — evaluated **inside the Neo4j write transaction** (node lock,
+  read, write): concurrent event workers and scans cannot interleave between
+  guard and write. An event at or below the stored version is `stale`.
+- Tombstones are soft-deleted Neo4j nodes (`deleted=true`, version kept) — so
+  the tombstone is atomic with the delete and a late write at-or-below it is
+  `stale`.
+- Finding events use a **transactional outbox**: the open/resolve state and the
+  event row commit together in Postgres; a relay enqueues them with
+  `jobId = finding-<id>` (at-least-once; the jobId dedups resends while BullMQ
+  retains the job). Rows left by a crash are drained at worker boot. A
+  stalled-job rerun is covered by the recompute at boot scan.
 - Attempts: 3 with exponential backoff. Exhausted jobs stay in the failed set
   (the poor-man's DLQ — inspectable, retryable; a dashboard is next-week work).
 
@@ -88,32 +98,38 @@ the sim API is.
 Two stores, split by query shape:
 
 - **Postgres — the system of record.** `scan_jobs` + `scan_partitions` (what ran,
-  what was readable), `processed_events` + `deleted_resources` (delivery
-  bookkeeping), `findings` (open/resolved state). All transactional, all
+  what was readable), `processed_events` (delivery
+  bookkeeping), `findings` (open/resolved state) + `finding_outbox`. All transactional, all
   point-queryable. This is the data reviewers audit.
 - **Neo4j — the account model.** One `(:Resource {arn})` node per resource with
-  `version`/`lastSeen`/raw attributes, edges derived from the IDs inside
+  `version`/`lastSeen`/`deleted`/raw attributes, edges derived from the IDs inside
   attributes (`IN_SUBNET`, `USES_ROLE`, `ATTACHED_TO`, …). Findings are path
   questions ("what uses this role?", "is this subnet public via explicit or
-  main route table?") — one Cypher traversal instead of N joins over a generic
-  resource table. Scans and events share one upsert path, so the model converges
+  main route table?") — edges make them natural to model. Detectors run on an
+  in-memory snapshot of the live nodes and edges (two reads per recompute, no
+  N+1 queries); Cypher-side detectors are the scale path (§4). Scans and events share one upsert path, so the model converges
   no matter which writer touched a node last.
 
 Why not one store? Postgres can't traverse cheaply; Neo4j can't do the
-transactional bookkeeping (inbox claims, finding diffs) as honestly. The split
+transactional bookkeeping (inbox, finding diffs, outbox) as honestly. The split
 follows the access pattern, not the entity.
 
 ## 3. How scans and events reconcile
 
-- **Duplicates** — inbox claim + `jobId`; duplicates are logged, never applied.
-- **Ordering** — every write compares versions (`stored >= incoming → stale`).
-  Delete events carry their version too: an older delete against a newer node is
-  `stale` and never resurrect-deletes. Refetched hint-only events compare
-  `max(event version, fetched version)`.
+- **Duplicates** — inbox check + `jobId`; duplicates are logged, never applied.
+- **Ordering** — the guard runs in the write transaction. Equal-version rule:
+  *events* at the stored version are `stale` (redelivery); *scans* at the stored
+  version refresh `lastSeen` and rebuild edges, or resurrect a tombstone they
+  see live. Delete events carry their version too: an older delete against a
+  newer node is `stale`. There is **no history-reset heuristic**: a sim restart
+  means clean state (`npm run clean`, see README "Restart workflow").
 - **Deletions** — three triggers: explicit delete event, scan-reconcile (below),
-  and single-get 404 on refetch. Every delete records a tombstone, so the late
-  write that arrives after the node is gone is ignored instead of resurrecting
-  it. Scan-reconcile records the last stored version as the tombstone.
+  and single-get 404 on refetch. All soft-delete (tombstone keeps the version),
+  so a late write at-or-below it is ignored. Scan-reconcile lists, locks and
+  deletes in one transaction and re-checks the cutoff under the locks, so a
+  node an event refreshed in between survives. Known window: a refetch-404
+  tombstone at the hint's version can be resurrected by a scan row read just
+  before; the real delete event or the next complete scan fixes it.
 - **Partial scans** — each scan fans out 34 partitions (10 regional × 3 regions
   + 4 global, straight from `GET /v1/catalog`, never hardcoded). Every
   partition lands a `ok | denied | failed` row; the job is `complete` only if
@@ -124,24 +140,25 @@ follows the access pattern, not the entity.
 
 ## 4. What breaks first at 100× scale, and what we'd do
 
-1. **Upsert round-trips.** Today: read-version + write per resource (~2 Bolt
-   round-trips × 2k resources — fine locally). At 200k resources this dominates.
-   Fix: batch upserts (`UNWIND`), conditional `SET` in a single Cypher
-   statement instead of read-then-write, parallelize per partition.
+1. **Upsert round-trips.** Today: lock + read + write per resource in one
+   transaction (several Bolt round-trips × 2k resources — fine locally). At
+   200k resources this dominates. Fix: batch upserts (`UNWIND`) with a
+   conditional `SET`, parallelize per partition. Detectors would also move
+   Cypher-side instead of loading the whole snapshot.
 2. **Full finding recompute per event.** Fine at sim-event rates; at real
    CloudTrail volume it isn't. Fix: targeted recompute — only detectors whose
    input types intersect the changed resource, plus debounced scan-end
    recompute.
 3. **Single worker, single queue.** Fix: partition scan jobs by region, scale
-   event workers horizontally (inbox claim + version guard already make them
+   event workers horizontally (inbox + the in-transaction version guard already make them
    safe to parallelize).
 4. **Scan duration vs event lag.** A full scan takes minutes; version guards keep
    it correct, but `lastSeen`-based deletion needs the scan-start cutoff to
    stay meaningful — at scale, switch deletion detection to per-partition
    cursors/checkpoints rather than one global cutoff.
 
-Nothing above changes the contracts (version guards, tombstones, complete
-flag) — only the throughput behind them.
+Nothing above changes the contracts (version guards, soft-delete tombstones,
+complete flag) — only the throughput behind them.
 
 ## 5. `infra/readonly-role.yaml`: is ReadOnlyAccess really read-only?
 
@@ -174,8 +191,8 @@ also bounds the blast radius the assignment's threat model cares about.
 ## 6. What adding to the system takes
 
 - **New finding kind:** one detector file in `src/modules/findings/`
-  (implement `detect(ctx)`), one line in `DETECTORS`, one unit test with a fake
-  graph. Nothing else changes — recompute, diff, queue events, logging, and the
+  (implement `detect(ctx)`), one line in `DETECTORS`, one unit test over a `SnapshotGraph`
+  built from plain nodes + edges. Nothing else changes — recompute, diff, queue events, logging, and the
   worker wiring are kind-agnostic.
 - **New resource type:** nothing, if it carries no references — the catalog
   drives partitions automatically and the node is stored. If it references

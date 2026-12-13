@@ -1,7 +1,8 @@
 /**
  * Live findings smoke: upserts a synthetic world (one of each problem kind)
  * into Neo4j, recomputes, expects all four kinds opened; deletes everything,
- * recomputes, expects all resolved; recomputes again, expects silence.
+ * recomputes, expects all resolved; resurrects at a newer version and expects
+ * everything to reopen; checks the outbox has one row per transition.
  * Cleans up nodes + findings rows. (Real sim data assertions would be
  * seed-dependent — synthetic nodes make the loop deterministic.)
  * Usage (repo root): backend/node_modules/.bin/tsx backend/scripts/findings-smoke.ts
@@ -13,7 +14,6 @@ import type { SimResource } from '../src/modules/inventory-client/index.js';
 import { DETECTORS } from '../src/modules/findings/detectors.js';
 import { recomputeFindings } from '../src/modules/findings/reconcile.js';
 import { clearFindings, migrateFindings, PgFindingStore } from '../src/modules/findings/store.js';
-import type { FindingEvent } from '../src/modules/findings/types.js';
 
 const env = loadEnv();
 const pool = new Pool({ connectionString: env.DATABASE_URL });
@@ -73,7 +73,6 @@ const world = [
   }),
 ];
 
-const events: FindingEvent[] = [];
 try {
   await migrateFindings(pool);
   // Setup: findings rows are global per kind — start from a clean table so
@@ -85,30 +84,41 @@ try {
   for (const r of world) await graph.upsertResource(r);
 
   const store = new PgFindingStore(pool);
-  const publish = async (e: FindingEvent) => {
-    events.push(e);
-  };
+  const recompute = () => recomputeFindings({ detectors: DETECTORS, graph, store });
+  const outboxCount = async () =>
+    Number((await pool.query<{ c: string }>('SELECT count(*) AS c FROM finding_outbox')).rows[0]?.c ?? 0);
 
-  const first = await recomputeFindings({ detectors: DETECTORS, graph, store, publish });
+  const first = await recompute();
   const kinds = new Set(first.opened.map((f) => f.kind));
   check('all four kinds opened', kinds.size === 4, [...kinds].sort().join(','));
   const admin = first.opened.find((f) => f.kind === 'admin-iam-role');
   const usedBy = (admin?.detail['usedBy'] as string[] | undefined) ?? [];
   check('admin role lists instance + lambda users', usedBy.length === 2, usedBy.join(','));
-  check('opened events published', events.filter((e) => e.kind === 'finding.opened').length === first.opened.length);
 
-  const second = await recomputeFindings({ detectors: DETECTORS, graph, store, publish });
+  const second = await recompute();
   check('steady state is silent', second.opened.length === 0 && second.resolved.length === 0);
 
-  await graph.deleteMany(world.map((r) => r.arn));
-  const third = await recomputeFindings({ detectors: DETECTORS, graph, store, publish });
+  // Delete everything (soft-delete at v2): all findings resolve.
+  for (const r of world) await graph.deleteResource(r.arn, 2);
+  const third = await recompute();
   check('deletions resolve findings', third.resolved.length === first.opened.length, `${third.resolved.length} resolved`);
-  check('resolved events published', events.filter((e) => e.kind === 'finding.resolved').length === third.resolved.length);
-
-  const fourth = await recomputeFindings({ detectors: DETECTORS, graph, store, publish });
+  const fourth = await recompute();
   check('post-resolve is silent', fourth.opened.length === 0 && fourth.resolved.length === 0);
+
+  // Resurrect at v3 (two passes: the second rebuilds edges to nodes resurrected later in the first).
+  for (const r of world) await graph.upsertResource({ ...r, version: 3 });
+  for (const r of world) await graph.upsertResource({ ...r, version: 3 });
+  const fifth = await recompute();
+  const kinds2 = new Set(fifth.opened.map((f) => f.kind));
+  check('reopen after resolve: all four kinds open again', kinds2.size === 4, [...kinds2].sort().join(','));
+  const admin2 = fifth.opened.find((f) => f.kind === 'admin-iam-role');
+  check('reopened admin role lists 2 users', ((admin2?.detail['usedBy'] as string[] | undefined) ?? []).length === 2);
+
+  const expected = first.opened.length + third.resolved.length + fifth.opened.length;
+  const rows = await outboxCount();
+  check('outbox holds one row per transition', rows === expected, `${rows} rows, expected ${expected}`);
 } finally {
-  await graph.deleteMany(world.map((r) => r.arn)).catch(() => 0);
+  await graph.purge(world.map((r) => r.arn)).catch(() => 0);
   await clearFindings(pool).catch(() => undefined);
   const left = await graph.countNodes().catch(() => -1);
   check('cleanup leaves 0 nodes', left === 0, `${left} left`);

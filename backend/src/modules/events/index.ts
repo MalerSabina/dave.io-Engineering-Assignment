@@ -1,6 +1,6 @@
 /** Public surface of the events module (webhook receiver + applier). */
 export { applyEvent, type ApplyResult, type EventFetcher, type EventInbox, type EventSink } from './applier.js';
-export { PgEventInbox, PgTombstones, clearEvents, migrateEvents, type TombstoneStore as TombstoneStore } from './store.js';
+export { PgEventInbox, clearEvents, migrateEvents } from './store.js';
 export {
   parseWebhookEvent,
   type DeleteEvent,
