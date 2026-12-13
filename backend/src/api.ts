@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url';
 import Fastify from 'fastify';
 import { createPool } from './lib/db.js';
 import { registerErrorHandling } from './common/filters.js';
@@ -144,7 +145,7 @@ export function buildApi() {
   return app;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const app = buildApi();
   app.listen({ port: env.BACKEND_PORT, host: '0.0.0.0' }, (err) => {
     if (err) {

@@ -30,7 +30,8 @@ export function decideUpsert(
 
 export function decideDelete(prev: number | null, deleted: boolean, v: number): DeleteDecision {
   if (prev === null) return 'deleted'; // unknown ARN: leave a bare tombstone
-  if (!deleted && prev > v) return 'stale';
+  // The sim bumps the version on deletion, so a delete at an equal version is not newer.
+  if (!deleted && prev >= v) return 'stale';
   if (deleted && prev >= v) return 'stale';
   return 'deleted';
 }

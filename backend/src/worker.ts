@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url';
 import { loadEnv } from './config/env.js';
 import { createLogger } from './lib/logger.js';
 import { eventWorker } from './lib/queue.js';
@@ -136,7 +137,7 @@ async function main(): Promise<void> {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((err) => {
     log.error({ err }, 'worker failed');
     process.exit(1);

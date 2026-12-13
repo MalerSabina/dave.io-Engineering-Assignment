@@ -18,6 +18,14 @@ export interface EventInbox {
   markProcessed(eventId: string): Promise<void>;
 }
 
+/** A refetch returned an older state than the event announced (read-after-write lag). */
+export class StaleFetchError extends Error {
+  constructor(arn: string, fetched: number, expected: number) {
+    super(`refetch of ${arn} returned v${fetched}, event announced v${expected}`);
+    this.name = 'StaleFetchError';
+  }
+}
+
 export type ApplyResult = UpsertResult | DeleteResult | 'duplicate';
 
 /**
@@ -50,6 +58,12 @@ export async function applyEvent(
     case 'iam.policy.detached':
     case 's3.bucket.policy.changed': {
       const current = await fetcher.getResource(event.arn);
+      // An outdated GET must not be treated as truth: throw WITHOUT marking the
+      // event processed so BullMQ retries it (10 attempts, backoff). If retries run
+      // out the job lands in the failed set and the next scan catches up.
+      if (current !== null && current.version < event.version) {
+        throw new StaleFetchError(event.arn, current.version, event.version);
+      }
       result =
         current === null
           ? await sink.deleteResource(event.arn, event.version)

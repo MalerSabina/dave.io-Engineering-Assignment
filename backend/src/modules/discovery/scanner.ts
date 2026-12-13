@@ -74,6 +74,7 @@ async function scanOnePartition(
   sink: AccountSink,
   partition: ScanPartition,
   pageLimit: number,
+  collected: SimResource[],
 ): Promise<PartitionOutcome> {
   const base = {
     type: partition.type,
@@ -86,6 +87,7 @@ async function scanOnePartition(
       onPage: async (page) => {
         for (const resource of page.resources) {
           await sink.upsertResource(resource, { onEqual: 'refresh' });
+          collected.push(resource);
           base.count += 1;
         }
       },
@@ -117,14 +119,29 @@ export interface ScanOptions {
  * denied/failed partition → no deletions, scan marked incomplete.
  */
 export async function runScan(deps: ScanOptions): Promise<ScanSummary> {
-  const { client, sink, store, concurrency, pageLimit = 100, log } = deps;
+  const { store, concurrency, pageLimit = 100, log } = deps;
   const startedAt = new Date().toISOString();
   const jobId = await store.createJob(startedAt);
   log?.info({ jobId, startedAt }, 'scan started');
 
+  try {
+    return await scanJob({ ...deps, concurrency, pageLimit, startedAt, jobId });
+  } catch (err) {
+    // Never leave the job unfinished: a crashed scan is recorded as incomplete.
+    await store.finalizeJob(jobId, false).catch(() => undefined);
+    throw err;
+  }
+}
+
+async function scanJob(
+  deps: ScanOptions & { pageLimit: number; startedAt: string; jobId: number },
+): Promise<ScanSummary> {
+  const { client, sink, store, concurrency, pageLimit, log, startedAt, jobId } = deps;
+  const collected: SimResource[] = [];
+
   const partitions = await client.listPartitions();
   const outcomes = await mapLimit(partitions, concurrency, async (p) => {
-    const outcome = await scanOnePartition(client, sink, p, pageLimit);
+    const outcome = await scanOnePartition(client, sink, p, pageLimit, collected);
     await store.recordPartition(jobId, outcome);
     if (outcome.status === 'ok') {
       log?.info(
@@ -139,6 +156,13 @@ export async function runScan(deps: ScanOptions): Promise<ScanSummary> {
     }
     return outcome;
   });
+
+  // Second pass: partitions finish in any order, so a resource may have been
+  // upserted before its edge targets existed. Re-upsert everything now (equal
+  // version → 'refreshed': attributes untouched, edges rebuilt; if an event
+  // bumped the version meanwhile → 'stale': harmless). Runs on partial scans too.
+  await mapLimit(collected, concurrency, (r) => sink.upsertResource(r, { onEqual: 'refresh' }));
+  log?.info({ jobId, resources: collected.length }, 'edges pass done');
 
   const seen = outcomes.reduce((n, o) => n + o.count, 0);
   const complete = outcomes.every((o) => o.status === 'ok');

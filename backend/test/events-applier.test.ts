@@ -131,4 +131,13 @@ describe('applyEvent', () => {
     assert.equal(await apply(e), 'applied');
     assert.ok(inbox.seen.has('h1'));
   });
+
+  it('hint event whose refetch is older than the event throws and is not marked', async () => {
+    fetcher = new FakeFetcher(new Map([['arn:a', res('arn:a', 3)]]));
+    const e = evt({ type: 'iam.policy.attached', eventId: 'h2', arn: 'arn:a', version: 5, policyArn: 'arn:p' });
+    await assert.rejects(() => apply(e), /StaleFetch|returned v3/);
+    assert.ok(!inbox.seen.has('h2'));
+    assert.equal(sink.upserts.length, 0);
+    assert.equal(sink.deletes.length, 0);
+  });
 });

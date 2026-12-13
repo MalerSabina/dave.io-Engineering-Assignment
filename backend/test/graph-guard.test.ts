@@ -27,7 +27,7 @@ describe('decideDelete', () => {
   const cases: [number | null, boolean, number, string][] = [
     [null, false, 2, 'deleted'],
     [3, false, 4, 'deleted'],
-    [3, false, 3, 'deleted'],
+    [3, false, 3, 'stale'],
     [5, false, 3, 'stale'],
     [3, true, 3, 'stale'],
     [5, true, 3, 'stale'],

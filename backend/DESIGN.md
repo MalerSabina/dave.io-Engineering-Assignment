@@ -123,7 +123,7 @@ follows the access pattern, not the entity.
 - **Ordering** — the guard runs in the write transaction. Equal-version rule:
   *events* at the stored version are `stale` (redelivery); *scans* at the stored
   version refresh `lastSeen` and rebuild edges, or resurrect a tombstone they
-  see live. Delete events carry their version too: an older delete against a
+  see live. Delete events carry their version too (the sim bumps the version on deletion): a delete at or below a live node's version, or an older delete against a
   newer node is `stale`. There is **no history-reset heuristic**: a sim restart
   means clean state (`npm run clean`, see README "Restart workflow").
 - **Deletions** — three triggers: explicit delete event, scan-reconcile (below),

@@ -1,5 +1,5 @@
 /** Public surface of the events module (webhook receiver + applier). */
-export { applyEvent, type ApplyResult, type EventFetcher, type EventInbox, type EventSink } from './applier.js';
+export { applyEvent, StaleFetchError, type ApplyResult, type EventFetcher, type EventInbox, type EventSink } from './applier.js';
 export { PgEventInbox, clearEvents, migrateEvents } from './store.js';
 export {
   parseWebhookEvent,

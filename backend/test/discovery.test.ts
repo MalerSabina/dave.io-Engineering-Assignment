@@ -174,4 +174,19 @@ describe('runScan', () => {
     assert.ok(sink.live('arn:a'));
     assert.equal(sink.nodes.get('arn:a')?.version, 5);
   });
+
+  it('a crashed scan (catalog throws) is finalized as incomplete and rethrown', async () => {
+    const client = new FakeClient(PARTS, {});
+    client.listPartitions = async () => {
+      throw new Error('catalog down');
+    };
+    await assert.rejects(() => runScan({ client, sink, store, concurrency: 1 }), /catalog down/);
+    assert.equal(store.jobs[0]?.complete, false);
+  });
+
+  it('second edge pass re-upserts every scanned resource', async () => {
+    const client = new FakeClient([{ type: 's3:bucket' }], { 's3:bucket': { pages: [[res('arn:a'), res('arn:b')]] } });
+    await runScan({ client, sink, store, concurrency: 2 });
+    assert.equal(sink.upserts.filter((r) => r.arn === 'arn:a').length, 2, 'once per pass');
+  });
 });

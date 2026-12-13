@@ -22,3 +22,5 @@ CREATE TABLE IF NOT EXISTS finding_outbox (
 );
 
 CREATE INDEX IF NOT EXISTS finding_outbox_unsent_idx ON finding_outbox (id) WHERE sent_at IS NULL;
+
+ALTER TABLE finding_outbox ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
