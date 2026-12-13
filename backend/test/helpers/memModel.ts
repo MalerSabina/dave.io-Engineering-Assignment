@@ -16,7 +16,10 @@ export class MemModel {
   async upsertResource(r: SimResource, opts: { onEqual?: 'refresh' | 'stale' } = {}): Promise<UpsertResult> {
     const cur = this.nodes.get(r.arn);
     const result = decideUpsert(cur?.version ?? null, cur?.deleted ?? false, r.version, opts.onEqual ?? 'refresh');
-    if (result === 'stale') return result;
+    if (result === 'stale') {
+      if ((opts.onEqual ?? 'refresh') === 'refresh' && cur && !cur.deleted) cur.lastSeen = new Date().toISOString();
+      return result;
+    }
     this.nodes.set(r.arn, { version: r.version, deleted: false, lastSeen: new Date().toISOString() });
     this.upserts.push(r);
     return result;

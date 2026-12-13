@@ -164,4 +164,14 @@ describe('runScan', () => {
     assert.deepEqual(gone, ['arn:old']);
     assert.ok(sink.live('arn:fresh'));
   });
+
+  it('a live node the scan returned at an OLDER version is still seen (not deleted)', async () => {
+    sink.nodes.set('arn:a', { version: 5, deleted: false, lastSeen: '2000-01-01T00:00:00.000Z' });
+    const client = new FakeClient([{ type: 's3:bucket' }], { 's3:bucket': { pages: [[res('arn:a', 1)]] } });
+    const summary = await runScan({ client, sink, store, concurrency: 1 });
+    assert.equal(summary.complete, true);
+    assert.deepEqual(summary.deleted, []);
+    assert.ok(sink.live('arn:a'));
+    assert.equal(sink.nodes.get('arn:a')?.version, 5);
+  });
 });

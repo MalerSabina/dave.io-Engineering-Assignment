@@ -1,5 +1,5 @@
 import Fastify from 'fastify';
-import { Pool } from 'pg';
+import { createPool } from './lib/db.js';
 import { registerErrorHandling } from './common/filters.js';
 import { registerRequestLogging } from './common/interceptors.js';
 import { loadEnv } from './config/env.js';
@@ -33,7 +33,7 @@ export function buildApi() {
     done(null, body as string);
   });
 
-  const pool = new Pool({ connectionString: env.DATABASE_URL });
+  const pool = createPool(env.DATABASE_URL, log);
   const graph = GraphRepo.fromEnv(env);
   const queue = eventQueue(env.REDIS_URL);
   const findingsQueue = findingQueue(env.REDIS_URL);
@@ -125,7 +125,7 @@ export function buildApi() {
     // Inbox claim in the worker is the second, durable dedup layer.
     await queue.add('event', event, {
       jobId: event.eventId,
-      attempts: 3,
+      attempts: 10,
       backoff: { type: 'exponential', delay: 1000 },
       removeOnComplete: 1000,
     });

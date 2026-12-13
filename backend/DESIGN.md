@@ -85,8 +85,11 @@ exactly-once:
   `jobId = finding-<id>` (at-least-once; the jobId dedups resends while BullMQ
   retains the job). Rows left by a crash are drained at worker boot. A
   stalled-job rerun is covered by the recompute at boot scan.
-- Attempts: 3 with exponential backoff. Exhausted jobs stay in the failed set
-  (the poor-man's DLQ — inspectable, retryable; a dashboard is next-week work).
+- Attempts: 10 with exponential backoff (~8.5 min, rides out a short Postgres
+  outage). Exhausted jobs stay in the failed set (the poor-man's DLQ —
+  inspectable, retryable; a dashboard is next-week work).
+- A failed findings recompute is marked owed and retried every 5 s until it
+  succeeds (the full recompute, never a replay of stale results).
 
 Honest caveat: Redis persistence is AOF (`--appendonly yes` in compose), but a
 Redis loss still drops queued-but-unprocessed jobs. Acceptable here because a

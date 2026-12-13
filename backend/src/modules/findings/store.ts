@@ -35,6 +35,7 @@ export class PgFindingStore {
     found: Finding[],
   ): Promise<{ opened: Finding[]; resolved: Finding[] }> {
     const client: PoolClient = await this.pool.connect();
+    let failed: unknown;
     try {
       await client.query('BEGIN');
       // Serialise concurrent syncs of one kind (also across processes).
@@ -85,10 +86,12 @@ export class PgFindingStore {
       await client.query('COMMIT');
       return { opened, resolved };
     } catch (err) {
-      await client.query('ROLLBACK');
+      failed = err;
+      await client.query('ROLLBACK').catch(() => undefined); // never mask the original error
       throw err;
     } finally {
-      client.release();
+      // Passing an error makes the pool destroy the (possibly broken) client.
+      client.release(failed === undefined ? undefined : failed instanceof Error ? failed : true);
     }
   }
 }

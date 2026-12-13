@@ -1,7 +1,8 @@
-import { Pool } from 'pg';
 import { loadEnv } from './config/env.js';
 import { createLogger } from './lib/logger.js';
 import { eventWorker } from './lib/queue.js';
+import { createPool } from './lib/db.js';
+import { owedSingleFlight } from './lib/owedSingleFlight.js';
 import { singleFlight } from './lib/singleFlight.js';
 import { InventoryClient } from './modules/inventory-client/index.js';
 import { GraphRepo } from './modules/graph/index.js';
@@ -28,7 +29,7 @@ const log = createLogger('worker');
  * Connected to the receiver by the queue; runs as a separate process.
  */
 async function main(): Promise<void> {
-  const pool = new Pool({ connectionString: env.DATABASE_URL });
+  const pool = createPool(env.DATABASE_URL, log);
   const graph = GraphRepo.fromEnv(env);
   try {
     await migrate(pool);
@@ -48,15 +49,22 @@ async function main(): Promise<void> {
       (err) => log.error({ err }, 'finding outbox relay crashed'),
     );
     // Recomputes are single-flight: concurrent triggers coalesce into one rerun.
-    const recomputeOnce = singleFlight(
+    // A failed run is remembered as owed and retried by the interval below (the
+    // full recompute, never a replay of stale results).
+    const recomputer = owedSingleFlight(
       () => recomputeFindings({ detectors: DETECTORS, graph, store: findingStore, log }),
       (err) => log.error({ err }, 'findings recompute failed'),
     );
     const recompute = async (): Promise<void> => {
-      await recomputeOnce();
+      await recomputer.run();
       await relay();
     };
-    setInterval(() => void relay(), 5_000).unref();
+    // Relay every tick; an owed recompute is only kicked off, never awaited, so a
+    // hung snapshot() cannot stall the outbox relay.
+    setInterval(() => {
+      if (recomputer.isOwed()) void recompute();
+      void relay();
+    }, 5_000).unref();
     await relay(); // drain rows left by a crash before anything else
 
     const doScan = async () => {
@@ -97,13 +105,14 @@ async function main(): Promise<void> {
           'resource deleted',
         );
       }
-      // A retried job (attemptsMade > 0) may have applied the model change on an
-      // earlier attempt whose recompute never ran: recompute unless it is a true duplicate.
+      // A retried job (attemptsMade > 0) may have written the graph and then thrown
+      // before markProcessed, so the retry reports 'duplicate'/'stale': recompute
+      // anyway (idempotent). Recompute failures are covered by the owed flag.
       if (
         result === 'applied' ||
         result === 'refreshed' ||
         result === 'deleted' ||
-        (job.attemptsMade > 0 && result !== 'duplicate')
+        job.attemptsMade > 0
       ) {
         await recompute();
       }

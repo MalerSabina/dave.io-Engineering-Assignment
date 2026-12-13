@@ -20,6 +20,7 @@ export async function relayOutbox(
   for (;;) {
     const client = await pool.connect();
     let n = 0;
+    let failed: unknown;
     try {
       await client.query('BEGIN');
       const res = await client.query<{ id: string; event: FindingEvent }>(
@@ -40,11 +41,12 @@ export async function relayOutbox(
       }
       await client.query('COMMIT');
     } catch (err) {
+      failed = err;
       await client.query('ROLLBACK').catch(() => undefined);
       log?.error({ err }, 'finding outbox relay failed');
       return total;
     } finally {
-      client.release();
+      client.release(failed === undefined ? undefined : failed instanceof Error ? failed : true);
     }
     total += n;
     if (n < BATCH) return total;

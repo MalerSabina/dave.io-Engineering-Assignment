@@ -130,7 +130,14 @@ export class GraphRepo {
         const now = new Date().toISOString();
         const { prev, deleted } = await lockAndRead(tx, resource.arn);
         const result = decideUpsert(prev, deleted, resource.version, onEqual);
-        if (result === 'stale') return result;
+        if (result === 'stale') {
+          // A scan that returned this live node still SAW it, even at an older
+          // version: mark it seen so deleteUnseen doesn't soft-delete it.
+          if (onEqual === 'refresh' && !deleted && prev !== null) {
+            await tx.run('MATCH (n:Resource {arn: $arn}) SET n.lastSeen = $now', { arn: resource.arn, now });
+          }
+          return result;
+        }
         if (result === 'applied') {
           await tx.run('MATCH (n:Resource {arn: $arn}) SET n += $props, n.deleted = false, n.lastSeen = $now', {
             arn: resource.arn,
